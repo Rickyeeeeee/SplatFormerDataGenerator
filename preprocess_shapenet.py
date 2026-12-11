@@ -5,12 +5,14 @@ from collections import Counter
 import csv
 from datetime import datetime, timezone
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import pickle
 import random
 import sys
+import tempfile
 
 from tqdm import tqdm
 
@@ -37,6 +39,10 @@ def parse_args(argv=None):
     p.add_argument('--skip-statistics', action='store_true', help='Generate splits and counts without loading checkpoints')
     p.add_argument('--statistics-max-gs-num', type=int, default=1_000_000)
     p.add_argument('--statistics-remove-outlier-ndevs', type=float, default=0.0)
+    p.add_argument('--grid-statistics-only', action='store_true', help='Compute cube statistics from every scene in existing training manifests')
+    p.add_argument('--grid-gs-count', type=int, default=4096, help='Fixed number of Gaussians per grid target')
+    p.add_argument('--grid-remove-outlier-ndevs', type=float, default=3.0)
+    p.add_argument('--grid-statistics-output', type=Path, help='Override dataset-local grid_statistics.json (one resolution only)')
     args = p.parse_args(argv)
     if min(args.resolutions) <= 0 or len(args.resolutions) != len(set(args.resolutions)):
         p.error('resolutions must be distinct positive integers')
@@ -46,6 +52,18 @@ def parse_args(argv=None):
         p.error('split ratios must be finite, non-negative, and sum to 1')
     if not math.isfinite(args.psnr_threshold) or not math.isfinite(args.statistics_remove_outlier_ndevs) or args.statistics_remove_outlier_ndevs < 0:
         p.error('thresholds must be finite and outlier threshold non-negative')
+    if args.grid_statistics_only:
+        side = round(args.grid_gs_count ** (1 / 3)) if args.grid_gs_count > 0 else 0
+        if side < 2 or side ** 3 != args.grid_gs_count:
+            p.error('--grid-gs-count must be a perfect cube of at least 8')
+        if not math.isfinite(args.grid_remove_outlier_ndevs) or args.grid_remove_outlier_ndevs < 0:
+            p.error('--grid-remove-outlier-ndevs must be finite and nonnegative')
+        if args.skip_statistics:
+            p.error('--grid-statistics-only cannot be combined with --skip-statistics')
+        if args.grid_statistics_output is not None and len(args.resolutions) != 1:
+            p.error('--grid-statistics-output requires one resolution')
+    elif args.grid_statistics_output is not None:
+        p.error('--grid-statistics-output requires --grid-statistics-only')
     if args.gs_dataset_root is None:
         args.gs_dataset_root = gs_dataset_root(args.strategy, args.max_splats)
     return args
@@ -148,8 +166,94 @@ def calculate_statistics(rows, root, resolution, max_count, outlier, train_steps
     return scenes, common.aggregate_scene_statistics(scenes), failures
 
 
+def calculate_grid_statistics(root, resolution, count, outlier):
+    """Compute cube moments using the same targets as the training GPU cache."""
+    # Avoid DataGenerator/utils.py shadowing the repository's utils package.
+    script_dir = Path(__file__).resolve().parent
+    sys.path[:] = [str(script_dir.parent)] + [entry for entry in sys.path if Path(entry).resolve() not in (script_dir, script_dir.parent)]
+    import torch
+    from dataset import gs_io
+    from dataset.gs_processing import GaussianProcessor
+    from utils.gaussian_cube import grid_target, morton_grid
+    from utils.gs_normalization import STATISTIC_KEYS
+
+    morton_grid(count)
+    base = root / 'shapenet' / str(resolution)
+    manifest = base / 'train_scenes.csv'
+    scene_ids = gs_io.read_scene_names(manifest)
+    if len(set(scene_ids)) != len(scene_ids):
+        raise ValueError(f'Duplicate scene IDs in {manifest}')
+    processor = GaussianProcessor(outlier, count)
+    scenes, reference = {}, None
+    for scene in tqdm(scene_ids, desc=f'{resolution}px grid statistics', unit='scene', dynamic_ncols=True):
+        try:
+            gaussians, checkpoint = gs_io.load_gsplat(base / 'gsplat' / scene)
+            normalized, _ = processor.process_native(gaussians)
+            target = grid_target(normalized, count)
+            shapes = {key: tuple(value.shape[1:]) for key, value in target.items()}
+            expected = {'means': (3,), 'scales': (3,), 'opacities': (1,), 'quats': (4,), 'features_dc': (3,)}
+            if any(shapes[key] != shape for key, shape in expected.items()):
+                raise ValueError(f'Invalid Gaussian attribute shapes: {shapes}')
+            if len(shapes['features_rest']) != 2 or shapes['features_rest'][-1] != 3:
+                raise ValueError('Higher-order SH channels must have shape [coefficients, 3]')
+            if reference is not None and reference != shapes:
+                raise ValueError('Parameter channel shapes differ between scenes')
+            reference = shapes
+            moments = {}
+            for key, stored_key in STATISTIC_KEYS.items():
+                value = target[key].double()
+                if not torch.isfinite(value).all():
+                    raise ValueError(f'Nonfinite grid target: {key}')
+                variance, mean = torch.var_mean(value, dim=0, unbiased=False)
+                moments[stored_key] = {'mean': mean.tolist(), 'variance': variance.tolist(), 'std': variance.sqrt().tolist()}
+            scenes[scene] = {'checkpoint': str(Path(checkpoint).resolve()), 'selected_gaussian_count': len(normalized['means']),
+                             'normalized': {'output': moments}}
+        except (OSError, EOFError, pickle.UnpicklingError, RuntimeError, TypeError, ValueError, KeyError) as error:
+            raise RuntimeError(f'Grid statistics failed for {scene}: {error}') from error
+
+    # Include both within-scene variance and variation between scene means.
+    output = {}
+    for key in STATISTIC_KEYS.values():
+        means = torch.tensor([scene['normalized']['output'][key]['mean'] for scene in scenes.values()], dtype=torch.float64)
+        variances = torch.tensor([scene['normalized']['output'][key]['variance'] for scene in scenes.values()], dtype=torch.float64)
+        mean = means.mean(dim=0)
+        variance = (variances + (means - mean).square()).mean(dim=0)
+        output[key] = {'mean': mean.tolist(), 'variance': variance.tolist(), 'std': variance.sqrt().tolist()}
+    return {'generated_at': datetime.now(timezone.utc).isoformat(), 'status': 'complete',
+            'config': {'dataset_split': 'train', 'gs_dataset_root': str(root.resolve()), 'resolution': resolution,
+                       'train_scene_list': str(manifest.resolve()), 'checkpoint_selection': 'latest'},
+            'grid_config': {'representation': 'morton_grid_activated_v1', 'count': count, 'scene_ids': scene_ids,
+                            'outlier_ndevs': outlier, 'splat_dir': str((base / 'gsplat').resolve()),
+                            'grid_bounds': [0, 1], 'padding': 'noise_to_gs'},
+            'summary': {'training_scenes': len(scene_ids), 'statistics_scenes': len(scenes), 'failure_count': 0},
+            'aggregate': {'normalized': {'weighting': 'equal_scene_mixture', 'scene_count': len(scenes), 'output': output}},
+            'scenes': scenes}
+
+
 def main(argv=None):
     args = parse_args(argv)
+    if args.grid_statistics_only:
+        for resolution in args.resolutions:
+            path = args.grid_statistics_output or args.gs_dataset_root / 'shapenet' / str(resolution) / 'grid_statistics.json'
+            temporary_path = None
+            try:
+                statistics = calculate_grid_statistics(args.gs_dataset_root, resolution, args.grid_gs_count,
+                                                      args.grid_remove_outlier_ndevs)
+                # Publish only complete JSON and preserve previous statistics on failure.
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as handle:
+                    temporary_path = Path(handle.name)
+                    json.dump(statistics, handle, indent=2, allow_nan=False)
+                    handle.write('\n')
+                temporary_path.replace(path)
+                print(f'Wrote grid statistics for {statistics["summary"]["training_scenes"]} training scenes to {path}', flush=True)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+                print(f'[ERROR] {error}', file=sys.stderr)
+                return 1
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
+        return 0
     rows_by_resolution, counts = {}, {}
     for resolution in args.resolutions:
         base = args.gs_dataset_root / 'shapenet' / str(resolution) / 'gsplat'
