@@ -273,3 +273,13 @@ done
 
 Verify the copies before deleting any old directories. Repeat for other gsplat
 strategy roots if needed.
+
+### GaussianCube preprocessing
+
+Run `preprocess_gaussiancube.sh` after fitting ShapeNet scenes. Edit its local paths as needed, or invoke `preprocess_gaussiancube.py --help` for all options. The script independently discovers and validates scenes, applies the PSNR threshold, and creates deterministic category-stratified splits. It uses the same scene intersection across requested image resolutions.
+
+The default grid is 16³ with bound 0.45; `--grid-size 32` produces the original 32³ layout. The grid size must be even. Checkpoint coordinates are used unchanged, so the grid bound and camera coordinate system must be consistent with the fitted data. Inputs with more splats than grid slots fail. Less populated scenes receive GaussianCube's nearly invisible padding at the positive grid corner. Four segmented assignments reproduce the original matching algorithm; CPU memory and runtime grow quickly with grid size and `--num-workers`.
+
+For each resolution, `<output-root>/shapenet/<resolution>/` contains `raw/`, `volume/`, `volume_act/`, `point_cloud/`, and `train.txt`, `val.txt`, `test.txt`. Files use nested `synset/model` IDs. `volume_act` contains activated Gaussian attributes and grid-relative positions. The colored PLY shows the fitted points colored by their assigned grid coordinates. The command recomputes scene outputs on each run.
+
+`mean_volume_act.pt` and `std_volume_act.pt` contain population statistics across training volumes at every grid location and channel, including padding. These are an explicit choice: GaussianCube does not publish its statistics-generation code. Standard deviations are saved exactly, including zeros; a training loader must handle zero values before division. Statistics are not written if any training scene fails, and any scene failure causes a nonzero exit. The script requires PyTorch, NumPy, POT, lapjv, and tqdm.
