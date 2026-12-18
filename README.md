@@ -283,3 +283,11 @@ The default grid is 16³ with bound 0.45; `--grid-size 32` produces the original
 For each resolution, `<output-root>/shapenet/<resolution>/` contains `raw/`, `volume/`, `volume_act/`, `point_cloud/`, and `train.txt`, `val.txt`, `test.txt`. Files use nested `synset/model` IDs. `volume_act` contains activated Gaussian attributes and grid-relative positions. The colored PLY shows the fitted points colored by their assigned grid coordinates. The command recomputes scene outputs on each run.
 
 `mean_volume_act.pt` and `std_volume_act.pt` contain population statistics across training volumes at every grid location and channel, including padding. These are an explicit choice: GaussianCube does not publish its statistics-generation code. Standard deviations are saved exactly, including zeros; a training loader must handle zero values before division. Statistics are not written if any training scene fails, and any scene failure causes a nonzero exit. The script requires PyTorch, NumPy, POT, lapjv, and tqdm.
+
+### GaussianCube interpolation viewer
+
+Run `./view_gaussiancube.sh` in the `srdatagenerator` environment and open the printed browser URL. Edit the launcher or pass `--volume`, `--mean`, `--std`, and `--bound` to select a preprocessed scene and its matching statistics. The bound must match preprocessing (the current dataset uses 0.5). The viewer needs CUDA, gsplat, viser, and nerfview.
+
+Select a `.pt` file from **Volume file** to switch scenes without restarting. To browse a different server-side folder, enter it in **Volume folder** and click **Refresh files**. The new volume must match the loaded statistics and use the same preprocessing bound. A load error leaves the previous scene visible.
+
+The slider blends fixed Gaussian noise with the activated cube; it does not run a diffusion model. Choose point cloud or gsplat rendering and use **Resample noise** for a new sample. `--seed`, `--temperature`, `--device`, and `--port` control sampling and the server. The current dataset statistics were computed from its training split only.

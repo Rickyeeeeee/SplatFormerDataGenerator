@@ -31,7 +31,7 @@ def parse_args(argv=None):
     p.add_argument('--resolutions', type=int, nargs='+', default=[128])
     p.add_argument('--train-steps', type=int, default=15000)
     p.add_argument('--psnr-threshold', type=float, default=23.0)
-    p.add_argument('--split-ratios', type=float, nargs=3, default=[0.9, 0.05, 0.05])
+    p.add_argument('--split-ratios', type=float, nargs=3, default=[1.0, 0.0, 0.0])
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--grid-size', type=int, default=16)
     p.add_argument('--bound', type=float, default=0.45)
@@ -69,14 +69,19 @@ def discover_scenes(image_root, gs_root, resolution, steps, threshold):
     passing, invalid = set(), Counter()
     for scene in tqdm(sorted(ids), desc=f'{resolution}px checking'):
         try:
+            # Check number of images
             image_dir = image_base / scene / 'images'
             with os.scandir(image_dir) as entries:
                 count = sum(entry.name.endswith('.png') for entry in entries)
             if count != 128:
                 raise ValueError(f'expected 128 PNGs, found {count}')
+
+            # Check splat checkpoint exists
             checkpoint = gs_base / scene / 'ckpts' / f'ckpt_{steps - 1}_rank0.pt'
             if not checkpoint.is_file() or not checkpoint.stat().st_size:
                 raise FileNotFoundError(f'missing or empty checkpoint: {checkpoint}')
+
+            # Load metrics and PSNR check
             metrics_path = gs_base / scene / 'stats' / f'val_step{steps - 1:04d}.json'
             with metrics_path.open() as handle:
                 metrics = json.load(handle)
@@ -87,9 +92,11 @@ def discover_scenes(image_root, gs_root, resolution, steps, threshold):
                 passing.add(scene)
             else:
                 invalid['psnr'] += 1
+        
         except (OSError, ValueError, TypeError, KeyError) as exc:
             invalid['invalid'] += 1
             print(f'[SKIP] {resolution}/{scene}: {exc}', file=sys.stderr)
+
     print(f'{resolution}px: {len(passing)} passing, {dict(invalid)}')
     return passing
 
