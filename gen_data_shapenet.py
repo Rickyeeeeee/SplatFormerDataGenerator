@@ -55,6 +55,7 @@ def parse_args(argv=None):
     p.add_argument('--max-splats', type=int, default=DEFAULT_MAX_SPLATS)
     p.add_argument('--train-steps', type=int, default=DEFAULT_TRAIN_STEPS,
                    help='Training iterations (default: 15000)')
+    p.add_argument('--grow-stop-iter', type=int, help='Stop growing Gaussians at this iteration (default strategy only)')
     p.add_argument('--skip-gs', action='store_true')
     p.add_argument('--blender', default=str(SCRIPT_DIR / 'blender-3.2.2-linux-x64/blender'))
     args = p.parse_args(argv)
@@ -65,6 +66,7 @@ def parse_args(argv=None):
     if args.gpu_id is not None and args.gpu_id < 0: p.error('--gpu-id must be non-negative')
     if args.max_splats < 4: p.error('--max-splats must be at least 4')
     if args.train_steps < 1: p.error('--train-steps must be positive')
+    if args.grow_stop_iter is not None and (args.strategy != 'default' or args.grow_stop_iter < 0): p.error('--grow-stop-iter requires the default strategy and a nonnegative iteration')
     if not args.resolutions or min(args.resolutions) <= 0 or len(set(args.resolutions)) != len(args.resolutions): p.error('resolutions must be distinct positive integers')
     if args.categories and any(not re.fullmatch(r'\d{8}', x) for x in args.categories): p.error('categories must be eight-digit synsets')
     if args.gs_dataset_root is None:
@@ -193,6 +195,8 @@ def process_scene(args, scene, env, run=subprocess.run):
         command = common.build_train_command(image_dir, out, scene, max_splats=args.max_splats, max_steps=args.train_steps)
         command[0] = sys.executable
         command[2] = args.strategy
+        if args.grow_stop_iter is not None:
+            command.append(f'--strategy.grow-stop-iter={args.grow_stop_iter}')
         run(command, env=env, check=True, cwd=SCRIPT_DIR)
         if not ckpt.is_file():
             raise RuntimeError(f'Training did not produce checkpoint: {out}')

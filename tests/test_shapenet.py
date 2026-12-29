@@ -125,6 +125,7 @@ class GeneratorTests(unittest.TestCase):
             self.assertEqual(args.gs_dataset_root, Path('/project/ricky/shapenet-sr-data-default-4096'))
             self.assertEqual(args.gpu_ids, [0, 2])
             self.assertEqual(args.scenes_per_gpu, 2)
+            self.assertIsNone(args.grow_stop_iter)
             self.assertEqual(gen.scene_root(Path('/images'), 128, 'colmap', '03001627/a'), Path('/images/shapenet/128/colmap/03001627/a'))
             with self.assertRaises(SystemExit): gen.parse_args(['--shapenet-root', tmp, '--gpu-ids', '0', '0'])
 
@@ -184,7 +185,7 @@ class GeneratorTests(unittest.TestCase):
     def test_resume_default_strategy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            args = gen.parse_args(['--shapenet-root', tmp, '--strategy', 'default', '--image-dataset-root', str(root / 'images'), '--gs-dataset-root', str(root / 'gs')])
+            args = gen.parse_args(['--shapenet-root', tmp, '--strategy', 'default', '--image-dataset-root', str(root / 'images'), '--gs-dataset-root', str(root / 'gs'), '--train-steps', '10000', '--grow-stop-iter', '5000'])
             scene = '03001627/a'
             mesh = root / scene / 'models/model_normalized.obj'
             mesh.parent.mkdir(parents=True); mesh.touch()
@@ -192,6 +193,9 @@ class GeneratorTests(unittest.TestCase):
             def run(command, **kwargs):
                 self.assertEqual(command[2], 'default')
                 self.assertIn('--strategy.cap-max=4096', command)
+                self.assertIn('--strategy.grow-stop-iter=5000', command)
+                self.assertIn('--strategy.refine-stop-iter=10000', command)
+                self.assertIn('--max-steps=10000', command)
                 (out / 'ckpts').mkdir(parents=True)
                 (out / 'ckpts' / gen.checkpoint_name(args.train_steps)).write_text('ok')
             with mock.patch.object(gen, 'render_complete', return_value=True):
